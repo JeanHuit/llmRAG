@@ -1,0 +1,6 @@
+- make sure you have python and pip installed
+- also  install ` sudo apt install tesseract-ocr`
+- setup a python env `python -m venv .llm` | you  might need to install venv   `apt install python3.12-venv`
+- do `pip install -r requirements.txt'
+- copy the model file to "~/.cache/gpt4all/"
+- run `python main.py`

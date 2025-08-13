@@ -1,0 +1,10 @@
+chroma_db
+# Ignore the Chroma database directory
+chroma_db/*
+# Ignore all files in the Chroma database directory
+sessions/
+# Ignore session files
+.env
+# Ignore environment variable files
+model/*.gguf
+# Ignore GGUF model files   
