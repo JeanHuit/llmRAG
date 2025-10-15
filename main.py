@@ -461,6 +461,75 @@ class CompletePersistentRAGSystem:
         if not self.collection:
             return {"error": "Database not initialized. Please run setup first."}
         
+        # Check for simple inputs that should receive quick responses
+        question_lower = question.lower().strip()
+        simple_inputs = {
+            "thank you", "thanks", "thank", "ty", 
+            "more", "go on", "continue", "elaborate", "explain more",
+            "ok", "okay", "yes", "no", "maybe",
+            "hi", "hello", "hey", "greetings",
+            "goodbye", "bye", "exit", "quit",
+            "please", "pls", "plz",
+            "good", "great", "awesome", "excellent",
+            "cool", "nice", "wonderful", "perfect"
+        }
+        
+        # Check if the question is a simple input or very short
+        if question_lower in simple_inputs or len(question.strip().split()) <= 2 and any(word in question_lower for word in simple_inputs):
+            quick_responses = {
+                "thank you": "You're welcome! Let me know if you need any more information.",
+                "thanks": "You're welcome! Feel free to ask more questions.",
+                "thank": "You're welcome!",
+                "ty": "You're welcome!",
+                "more": "What specific aspect would you like to know more about?",
+                "go on": "What topic would you like me to elaborate on?",
+                "continue": "What would you like to explore further?",
+                "elaborate": "Could you clarify what you'd like me to elaborate on?",
+                "explain more": "What specific part would you like me to explain in more detail?",
+                "ok": "Okay, let me know if you'd like to know more about anything.",
+                "okay": "Okay, feel free to ask if you have more questions.",
+                "yes": "Great! What else would you like to know?",
+                "no": "Okay, is there something else I can help you with?",
+                "maybe": "Let me know if you'd like more information on this topic.",
+                "hi": "Hello! How can I assist you today?",
+                "hello": "Hello! How can I help you?",
+                "hey": "Hi there! How can I assist you?",
+                "greetings": "Greetings! What can I help you with?",
+                "goodbye": "Goodbye! Feel free to come back if you have more questions.",
+                "bye": "Bye! Don't hesitate to return if you need help.",
+                "exit": "Exit received. Feel free to come back anytime.",
+                "quit": "Quit received. You can return anytime you need help.",
+                "please": "I'm here to help! What would you like to know?",
+                "pls": "I'm here to help! How can I assist you?",
+                "plz": "I'm here to help! What can I do for you?",
+                "good": "I'm glad you think so! Is there anything else I can help with?",
+                "great": "Great! What else would you like to explore?",
+                "awesome": "Awesome! Let me know if there's more you'd like to know.",
+                "excellent": "Excellent! How else can I assist you?",
+                "cool": "Cool! What else interests you?",
+                "nice": "Nice! Is there more you'd like to discuss?",
+                "wonderful": "Wonderful! How can I further assist you?",
+                "perfect": "Perfect! What else can I help you with?"
+            }
+            
+            # Find the most appropriate response
+            response = "Got it! How else can I assist you?"
+            for simple_input in simple_inputs:
+                if simple_input in question_lower:
+                    response = quick_responses.get(simple_input, response)
+                    break
+            
+            # Add to conversation memory
+            self.memory.add_exchange(question, response)
+            return {
+                "answer": response,
+                "sources": [],
+                "context_length": 0,
+                "is_follow_up": False,
+                "session_id": self.memory.session_id,
+                "llm_available": True
+            }
+        
         # If no LLM model, return search results only
         if not self.llm_model:
             search_results = self.search_documents(question, top_k)
@@ -524,7 +593,7 @@ class CompletePersistentRAGSystem:
         
         # Build the prompt
         if conversation_context and is_follow_up:
-            prompt = f"""You are having a conversation about documents. Use both the conversation history and document context to answer the current question.
+            prompt = f"""You are having a detailed conversation about documents. Use both the conversation history and document context to provide a comprehensive, well-structured answer to the current question.
 
 Conversation History:
 {conversation_context}
@@ -537,23 +606,37 @@ Current Question: {question}
 Instructions:
 - If this question refers to previous parts of our conversation (using words like "it", "that", "this"), use the conversation history to understand what they're referring to
 - Answer based on both the conversation context and the document information
-- If the question can't be answered from either source, say so clearly
+- Provide a detailed, comprehensive answer with specific information from the context
+- Structure your response logically with clear explanations
+- If the context contains multiple relevant points, elaborate on each appropriately
+- Include relevant examples or specifics if available in the context
 - Be conversational and refer back to previous discussion when relevant
+- If the question can't be answered from either source, say so clearly and explain why
+- Ensure your answer is thorough while staying grounded in the provided context
 
 Answer:"""
         else:
-            prompt = f"""Based on the following document context, answer the question. If the context doesn't contain enough information, say so clearly.
+            prompt = f"""Based on the following document context, provide a comprehensive, detailed, and well-structured answer to the question. Your response should be thorough, informative, and directly address the question using the provided information.
 
 Document Context:
 {document_context}
 
 Question: {question}
 
+Instructions:
+- Provide a detailed answer with specific information from the context
+- Structure your response logically with clear explanations
+- If the context contains multiple relevant points, elaborate on each appropriately
+- Include relevant examples or specifics if available in the context
+- If the context doesn't contain enough information to fully answer the question, explain what information is missing and what can be inferred from the available data
+- Ensure your answer is comprehensive while staying grounded in the provided context
+- Use clear, professional language while maintaining an informative tone
+
 Answer:"""
         
         # Generate response
         try:
-            response = self.llm_model.generate(prompt, max_tokens=512, temp=0.7)
+            response = self.llm_model.generate(prompt, max_tokens=1024, temp=0.7)
             answer = response.strip()
             
             # Add to conversation memory
