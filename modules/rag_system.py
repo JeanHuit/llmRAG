@@ -42,6 +42,11 @@ class CompletePersistentRAGSystem:
         self.memory = ConversationMemory()
         self.document_processor = DocumentProcessor(self.pdf_folder, self.chunk_size, self.chunk_overlap)
         
+        # Conversation state tracking to prevent loops
+        self.last_response_time = None
+        self.recent_responses = []  # Track recent responses to detect loops
+        self.recent_questions = []  # Track recent questions to detect patterns
+        
         # Create necessary folders
         os.makedirs(self.pdf_folder, exist_ok=True)
         os.makedirs(self.sessions_folder, exist_ok=True)
@@ -223,25 +228,245 @@ class CompletePersistentRAGSystem:
         follow_up_indicators = [
             "what about", "how about", "and", "also", "furthermore", "additionally",
             "can you tell me more", "elaborate", "explain further", "what else",
-            "continue", "more details", "expand on", "tell me about that",
-            "it", "this", "that", "they", "them", "those", "these"
+            "continue", "more details", "expand on", "tell me about that"
         ]
         
         question_lower = question.lower()
-        return any(indicator in question_lower for indicator in follow_up_indicators)
+        # Only consider pronouns as follow-up indicators if they're not the entire question
+        pronouns = ["it", "this", "that", "they", "them", "those", "these"]
+        
+        # Check for follow-up indicators
+        has_indicator = any(indicator in question_lower for indicator in follow_up_indicators)
+        
+        # Check for pronouns only if the question is more than just the pronoun
+        has_pronoun = any(pronoun == question_lower for pronoun in pronouns)
+        has_pronoun_context = any(f" {pronoun} " in question_lower or question_lower.startswith(f"{pronoun} ") or question_lower.endswith(f" {pronoun}") for pronoun in pronouns) and len(question.split()) > 1
+        
+        return has_indicator or has_pronoun_context
+
+    def _has_response_loop_pattern(self) -> bool:
+        """Check if recent questions and responses form a loop pattern."""
+        if len(self.recent_questions) < 3:
+            return False
+            
+        # Check if questions are cycling through similar topics
+        question_patterns = []
+        for q in self.recent_questions:
+            # Extract key terms from questions
+            words = set(q.split())
+            # Remove common stop words to focus on content words
+            stop_words = {"the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for", "of", "with", "by", "is", "are", "was", "were", "be", "been", "being", "have", "has", "had", "do", "does", "did", "will", "would", "could", "should", "may", "might", "must", "can", "this", "that", "these", "those", "i", "you", "he", "she", "it", "we", "they", "me", "him", "her", "us", "them"}
+            content_words = words - stop_words
+            question_patterns.append(content_words)
+        
+        # Check for repeating patterns in the recent questions
+        if len(question_patterns) >= 4:
+            # Check if first half matches second half (indicating a cycle)
+            mid = len(question_patterns) // 2
+            first_half = question_patterns[:mid]
+            second_half = question_patterns[mid:mid*2]
+            
+            # If the halves are similar, it's likely a loop
+            if len(first_half) == len(second_half):
+                similarity_count = 0
+                for i in range(len(first_half)):
+                    if first_half[i] == second_half[i]:
+                        similarity_count += 1
+                if similarity_count >= len(first_half) * 0.6:  # 60% threshold
+                    return True
+        
+        # Check for response patterns
+        if len(self.recent_responses) >= 3:
+            # Check if responses have similar beginnings or are too repetitive
+            response_beginnings = [resp[:20] for resp in self.recent_responses if resp]
+            unique_beginnings = set(response_beginnings)
+            
+            # If most responses start the same way, it might be a loop
+            if len(unique_beginnings) <= max(1, len(self.recent_responses) * 0.4):  # Same beginning in 60%+ of responses
+                return True
+        
+        return False
+
+    def _remove_self_repetitive_content(self, text: str) -> str:
+        """Remove repetitive paragraphs/phrases within a single response."""
+        if not text:
+            return text
+            
+        # Split text into paragraphs (separated by double newlines or multiple newlines)
+        paragraphs = [p.strip() for p in text.split('\n\n') if p.strip()]
+        
+        # If we only have one paragraph, split by sentences
+        if len(paragraphs) <= 1:
+            import re
+            # Split text into sentences
+            sentences = re.split(r'[.!?]+', text)
+            sentences = [s.strip() for s in sentences if s.strip()]
+            
+            # Remove duplicate sentences
+            seen_sentences = set()
+            unique_sentences = []
+            for sent in sentences:
+                # Clean sentence for comparison (remove extra whitespace)
+                clean_sent = ' '.join(sent.split())
+                if clean_sent and clean_sent.lower() not in seen_sentences:
+                    seen_sentences.add(clean_sent.lower())
+                    unique_sentences.append(sent)
+            
+            return '. '.join(unique_sentences) + '.' if unique_sentences else text
+        
+        # For multiple paragraphs, remove duplicate paragraphs
+        seen_paragraphs = set()
+        unique_paragraphs = []
+        for para in paragraphs:
+            # Clean paragraph for comparison
+            clean_para = ' '.join(para.split())
+            if clean_para and clean_para.lower() not in seen_paragraphs:
+                seen_paragraphs.add(clean_para.lower())
+                unique_paragraphs.append(para)
+        
+        return '\n\n'.join(unique_paragraphs)
+
+    def _extract_relevant_info_from_context(self, question: str, context: str) -> str:
+        """Extract relevant information from context when LLM fails to do so."""
+        if not context.strip():
+            return "The answer is not available in the provided context."
+        
+        # Split context into chunks
+        context_parts = context.split('[Document ')
+        relevant_parts = []
+        
+        question_lower = question.lower()
+        
+        # Look for context parts that mention key terms from the question
+        for part in context_parts:
+            if part.strip():
+                part_lower = part.lower()
+                # Check if question terms appear in this part
+                question_words = question_lower.split()
+                matches = sum(1 for word in question_words if len(word) > 3 and word in part_lower)  # Only count meaningful words
+                
+                if matches > 0 or any(q_word in part_lower for q_word in question_words if len(q_word) > 3):
+                    relevant_parts.append(part.strip())
+        
+        if relevant_parts:
+            # Return the most relevant parts
+            return "Based on the documents: " + " ".join(relevant_parts[:2])  # Return first 2 relevant parts
+        else:
+            return "The answer is not available in the provided context."
+
+    def _is_repetitive_response(self, current_question: str) -> bool:
+        """Check if the conversation is becoming repetitive."""
+        if len(self.memory.conversation_history) < 2:
+            return False
+            
+        # Check if the current question is similar to previous ones (indicating a loop)
+        recent_questions = [exchange['question'] for exchange in self.memory.conversation_history[-3:]]
+        
+        for prev_question in recent_questions:
+            # Simple similarity check - if questions are similar (80% overlap in words)
+            current_words = set(current_question.lower().split())
+            prev_words = set(prev_question.lower().split())
+            
+            if current_words and prev_words:
+                common_words = current_words.intersection(prev_words)
+                similarity = len(common_words) / max(len(current_words), len(prev_words))
+                
+                if similarity > 0.7:  # If 70% of words overlap
+                    return True
+        
+        # Check if recent answers are repetitive
+        recent_answers = [exchange['answer'] for exchange in self.memory.conversation_history[-3:]]
+        
+        for i in range(len(recent_answers) - 1):
+            if recent_answers[i] == recent_answers[i + 1]:
+                return True  # Two consecutive identical answers
+                
+        return False
+
+    def _would_be_repetitive(self, current_question: str, proposed_answer: str) -> bool:
+        """Check if adding this answer would create a repetitive pattern."""
+        if len(self.memory.conversation_history) < 1:
+            return False
+            
+        # Check if the proposed answer is very similar to the last answer
+        last_exchange = self.memory.conversation_history[-1]
+        last_answer = last_exchange['answer']
+        
+        # Calculate similarity between proposed answer and last answer
+        last_words = set(last_answer.lower().split())
+        proposed_words = set(proposed_answer.lower().split())
+        
+        if last_words and proposed_words:
+            common_words = last_words.intersection(proposed_words)
+            similarity = len(common_words) / max(len(last_words), len(proposed_words))
+            
+            # If 80% of words overlap, consider it repetitive
+            if similarity > 0.8:
+                return True
+        
+        # Check if this would create a pattern of similar questions getting similar answers
+        recent_exchanges = self.memory.conversation_history[-2:]
+        for exchange in recent_exchanges:
+            # Check question similarity
+            prev_question = exchange['question']
+            current_q_words = set(current_question.lower().split())
+            prev_q_words = set(prev_question.lower().split())
+            
+            if current_q_words and prev_q_words:
+                q_similarity = len(current_q_words.intersection(prev_q_words)) / max(len(current_q_words), len(prev_q_words))
+                
+                # If question is similar and answer would also be similar, it's repetitive
+                prev_answer = exchange['answer']
+                prev_a_words = set(prev_answer.lower().split())
+                proposed_a_words = set(proposed_answer.lower().split())
+                
+                if prev_a_words and proposed_a_words:
+                    a_similarity = len(proposed_a_words.intersection(prev_a_words)) / max(len(proposed_a_words), len(prev_a_words))
+                    
+                    if q_similarity > 0.7 and a_similarity > 0.7:
+                        return True
+        
+        # Check for repetitive redirect phrases that indicate a loop
+        redirect_patterns = [
+            "going in circles", "could you clarify", "ask your question", 
+            "different way", "perhaps ask", "in another way", 
+            "focus on a specific", "repetitive", "similar",
+            "going in circles", "round and round", "spinning"
+        ]
+        
+        proposed_lower = proposed_answer.lower()
+        last_lower = last_answer.lower()
+        
+        # If both answers contain redirect patterns, consider it repetitive
+        has_current_redirect = any(pattern in proposed_lower for pattern in redirect_patterns)
+        has_last_redirect = any(pattern in last_lower for pattern in redirect_patterns)
+        
+        if has_current_redirect and has_last_redirect:
+            return True
+            
+        return False
     
     def _enhance_query_with_context(self, question: str) -> str:
         """Enhance the search query with conversation context for better retrieval."""
         if not self.memory.conversation_history:
             return question
         
-        # Get recent topics to add context to the search
+        # Only enhance if this is genuinely a follow-up based on context
         recent_topics = self.memory.get_recent_topics(2)
         if recent_topics:
-            # Combine current question with recent context for better search
-            context_keywords = " ".join(recent_topics[-1].split()[:5])  # Last 5 words from recent question
-            enhanced_query = f"{question} {context_keywords}"
-            return enhanced_query
+            # Only add context if the current question seems to be related to recent topics
+            question_lower = question.lower()
+            recent_context = recent_topics[-1].lower()
+            
+            # Check if question refers to previous content using pronouns or related terms
+            context_indicators = ["it", "this", "that", "these", "those", "mentioned", "above", "previous"]
+            has_context_ref = any(indicator in question_lower for indicator in context_indicators)
+            
+            if has_context_ref:
+                # Combine current question with recent context for better search
+                context_keywords = " ".join(recent_topics[-1].split()[:5])  # Last 5 words from recent question
+                enhanced_query = f"{question} {context_keywords}"
+                return enhanced_query
         
         return question
     
@@ -300,6 +525,17 @@ class CompletePersistentRAGSystem:
             "good", "great", "awesome", "excellent",
             "cool", "nice", "wonderful", "perfect"
         }
+        
+        # Check for potential repetitive responses to prevent loops
+        if self._is_repetitive_response(question) or self._has_response_loop_pattern():
+            return {
+                "answer": "I notice we might be going in circles. Could you clarify or ask your question in a different way? I'm here to help with specific information from the documents.",
+                "sources": [],
+                "context_length": 0,
+                "is_follow_up": False,
+                "session_id": self.memory.session_id,
+                "llm_available": True
+            }
         
         # Check if the question is a simple input or very short
         if question_lower in simple_inputs or len(question.strip().split()) <= 2 and any(word in question_lower for word in simple_inputs):
@@ -420,44 +656,40 @@ class CompletePersistentRAGSystem:
         
         # Build the prompt
         if conversation_context and is_follow_up:
-            prompt = f"""You are having a detailed conversation about documents. Use both the conversation history and document context to provide a comprehensive, well-structured answer to the current question.
+            prompt = f"""You are an assistant answering questions based only on the retrieved documents provided below.
+
+Instructions:
+- Only use information found in the retrieved documents.
+- Do not include information from outside knowledge or make up facts.
+- If the answer cannot be found in the documents, respond with: "The answer is not available in the provided context."
+- When referencing information, stay true to the original wording and meaning.
+- Do not create or fake code snippets, examples, or data unless they are explicitly in the documents.
+- Use the conversation history only to understand context, but do not generate answers based on it alone.
 
 Conversation History:
 {conversation_context}
 
-Document Context:
+Retrieved Documents:
 {document_context}
 
 Current Question: {question}
 
-Instructions:
-- If this question refers to previous parts of our conversation (using words like "it", "that", "this"), use the conversation history to understand what they're referring to
-- Answer based on both the conversation context and the document information
-- Provide a detailed, comprehensive answer with specific information from the context
-- Structure your response logically with clear explanations
-- If the context contains multiple relevant points, elaborate on each appropriately
-- Include relevant examples or specifics if available in the context
-- Be conversational and refer back to previous discussion when relevant
-- If the question can't be answered from either source, say so clearly and explain why
-- Ensure your answer is thorough while staying grounded in the provided context
-
 Answer:"""
         else:
-            prompt = f"""Based on the following document context, provide a comprehensive, detailed, and well-structured answer to the question. Your response should be thorough, informative, and directly address the question using the provided information.
-
-Document Context:
-{document_context}
-
-Question: {question}
+            prompt = f"""You are an assistant answering questions based only on the retrieved documents provided below.
 
 Instructions:
-- Provide a detailed answer with specific information from the context
-- Structure your response logically with clear explanations
-- If the context contains multiple relevant points, elaborate on each appropriately
-- Include relevant examples or specifics if available in the context
-- If the context doesn't contain enough information to fully answer the question, explain what information is missing and what can be inferred from the available data
-- Ensure your answer is comprehensive while staying grounded in the provided context
-- Use clear, professional language while maintaining an informative tone
+- Only use information found in the retrieved documents.
+- Do not include information from outside knowledge or make up facts.
+- If the answer cannot be found in the documents, respond with: "The answer is not available in the provided context."
+- When referencing information, stay true to the original wording and meaning.
+- Do not create or fake code snippets, examples, or data unless they are explicitly in the documents.
+
+Retrieved Documents:
+{document_context}
+
+User Question:
+{question}
 
 Answer:"""
         
@@ -465,6 +697,29 @@ Answer:"""
         try:
             response = self.llm_model.generate(prompt, max_tokens=1024, temp=0.7)
             answer = response.strip()
+            
+            # Remove self-repetitive content within the answer
+            answer = self._remove_self_repetitive_content(answer)
+            
+            # Check for hallucination - if response indicates no info in context but we have context
+            if "not available in the provided context" in answer.lower() and document_context.strip():
+                # Attempt to extract information from documents anyway
+                answer = self._extract_relevant_info_from_context(question, document_context)
+            
+            # Check if this answer would be repetitive before adding to memory
+            if self._would_be_repetitive(question, answer):
+                # Generate a different type of response to break the loop
+                answer = "I notice we might be going in circles. Let me try to approach this differently. Could you perhaps ask your question in another way or focus on a specific aspect you'd like to explore?"
+            
+            # Track recent questions and responses to prevent loops
+            self.recent_questions.append(question.lower().strip())
+            self.recent_responses.append(answer.lower().strip())
+            
+            # Keep only the last 5 exchanges to detect patterns
+            if len(self.recent_questions) > 5:
+                self.recent_questions = self.recent_questions[-5:]
+            if len(self.recent_responses) > 5:
+                self.recent_responses = self.recent_responses[-5:]
             
             # Add to conversation memory
             self.memory.add_exchange(
